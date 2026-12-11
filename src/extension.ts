@@ -3,6 +3,7 @@ import { exec } from 'child_process';
 import * as path from 'path';
 import * as util from 'util';
 import * as fs from 'fs';
+import * as os from 'os';
 import { generateSlugCandidates } from './slug';
 
 const execAsync = util.promisify(exec);
@@ -14,12 +15,33 @@ function cfg<T>(key: string, fallback: T): T {
 
 /** 指定ディレクトリで git コマンドを実行 */
 async function git(cwd: string, args: string): Promise<string> {
-  const { stdout } = await execAsync(`git ${args}`, { cwd, maxBuffer: 1024 * 1024 * 10 });
+  const { stdout } = await execAsync(`git ${args}`, {
+    cwd,
+    maxBuffer: 1024 * 1024 * 10,
+    // status が index を書き換えて他の git 操作とロック競合するのを避ける
+    env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+  });
   return stdout.trim();
+}
+
+/** 同時実行数を制限して map する */
+async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const results: R[] = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      results[i] = await fn(items[i]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return results;
 }
 
 /** 拡張のコンテキスト（最近使ったリポジトリの記憶などに使う） */
 let extensionContext: vscode.ExtensionContext | undefined;
+/** 出力パネル「Worktree Switcher」用ログ */
+let log: vscode.LogOutputChannel | undefined;
 const RECENT_REPO_KEY = 'worktreeSwitcher.recentRepo';
 
 /**
@@ -150,11 +172,19 @@ function worktreesDir(repo: string): string {
 }
 
 /** 新しいウィンドウ(設定次第)でフォルダを開く */
-async function openFolder(fsPath: string) {
-  const newWindow = cfg('openInNewWindow', true);
-  await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(fsPath), {
-    forceNewWindow: newWindow,
-  });
+async function openFolder(fsPath: string, forceNewWindow?: boolean) {
+  const newWindow = forceNewWindow ?? cfg('openInNewWindow', true);
+  const uri = vscode.Uri.file(fsPath);
+  const opts = newWindow ? { forceNewWindow: true } : { forceReuseWindow: true };
+  log?.info(`openFolder: ${fsPath} opts=${JSON.stringify(opts)} exists=${fs.existsSync(fsPath)}`);
+  try {
+    // 同一ウィンドウ時は File > Open Folder と同じくウィンドウを再読み込みして開く
+    await vscode.commands.executeCommand('vscode.openFolder', uri, opts);
+    log?.info('openFolder: executeCommand resolved');
+  } catch (e: any) {
+    log?.error(`openFolder failed: ${e?.stack ?? e}`);
+    vscode.window.showErrorMessage(`フォルダを開けませんでした: ${e?.message ?? e}`);
+  }
 }
 
 /** 入力名をディレクトリ/ブランチに使える形へ正規化 */
@@ -315,22 +345,38 @@ async function listWorktrees() {
   const porcelain = await git(repo, 'worktree list --porcelain');
   const entries = parseWorktrees(porcelain);
 
+  const newWindowButton: vscode.QuickInputButton = {
+    iconPath: new vscode.ThemeIcon('multiple-windows'),
+    tooltip: '新規ウィンドウで開く',
+  };
   const items = entries.map((e) => ({
     label: path.basename(e.worktree),
     description: e.branch ? `[${e.branch}]` : `(detached ${e.head ?? ''})`,
     detail: e.worktree,
     fsPath: e.worktree,
+    buttons: [newWindowButton],
   }));
 
-  const pick = await vscode.window.showQuickPick(items, {
-    placeHolder: '開くworktreeを選択',
-    matchOnDescription: true,
-    matchOnDetail: true,
+  // 入力で絞り込み → 選択でこのウィンドウに開く / 右のボタンで新規ウィンドウ
+  const qp = vscode.window.createQuickPick<(typeof items)[number]>();
+  qp.title = 'Worktree を検索';
+  qp.placeholder = '開くworktreeを選択（Enter: このウィンドウ / 右のボタン: 新規ウィンドウ）';
+  qp.matchOnDescription = true;
+  qp.matchOnDetail = true;
+  qp.items = items;
+  qp.onDidAccept(() => {
+    const sel = qp.selectedItems[0];
+    qp.hide();
+    if (sel) {
+      void openFolder(sel.fsPath, false);
+    }
   });
-  if (!pick) {
-    return;
-  }
-  await openFolder(pick.fsPath);
+  qp.onDidTriggerItemButton((ev) => {
+    qp.hide();
+    void openFolder(ev.item.fsPath, true);
+  });
+  qp.onDidHide(() => qp.dispose());
+  qp.show();
 }
 
 /**
@@ -464,18 +510,35 @@ interface WtInfo {
   dirty: boolean;
 }
 
-/** Workspace ルート（.worktrees の置き場所）を推定する */
+const LAST_ROOT_KEY = 'worktreeSwitcher.lastRoot';
+
+/** ~ をホームディレクトリに展開 */
+function expandHome(p: string): string {
+  return p.startsWith('~') ? path.join(os.homedir(), p.slice(1)) : p;
+}
+
+/**
+ * Workspace ルート（.worktrees の置き場所）を推定する。
+ * 優先順位（<root>/<centralDir> が実在する最初の候補を採用）:
+ *   1. 設定 worktreeSwitcher.workspaceRoot
+ *   2. 開いているフォルダ自身 / その祖先
+ *   3. 前回一覧表示に成功したルート
+ *   4. 直近で使ったリポジトリの親
+ * 開いているフォルダが Workspace 外（別ディレクトリのプロジェクト等）でも一覧が消えないようにする。
+ */
 function detectWorkspaceRoot(): string | undefined {
   const centralDir = cfg('centralDirName', '.worktrees');
   const folders = vscode.workspace.workspaceFolders ?? [];
+  const candidates: string[] = [];
 
+  const configured = cfg('workspaceRoot', '').trim();
+  if (configured) {
+    candidates.push(expandHome(configured));
+  }
   for (const f of folders) {
     let dir = f.uri.fsPath;
-    // 開いているフォルダ自身やその祖先に <centralDir> があればその親をルートとする
     for (let i = 0; i < 8; i++) {
-      if (fs.existsSync(path.join(dir, centralDir))) {
-        return dir;
-      }
+      candidates.push(dir);
       const parent = path.dirname(dir);
       if (parent === dir) {
         break;
@@ -483,13 +546,24 @@ function detectWorkspaceRoot(): string | undefined {
       dir = parent;
     }
   }
-  // フォールバック: 最初に開いているフォルダの親（本体が <root>/<repo> 前提）
-  if (folders.length > 0) {
-    return path.dirname(folders[0].uri.fsPath);
+  const lastRoot = extensionContext?.globalState.get<string>(LAST_ROOT_KEY);
+  if (lastRoot) {
+    candidates.push(lastRoot);
   }
-  // さらにフォールバック: 直近で使ったrepoの親
   const recent = extensionContext?.globalState.get<string>(RECENT_REPO_KEY);
-  return recent ? path.dirname(recent) : undefined;
+  if (recent) {
+    candidates.push(path.dirname(recent));
+  }
+
+  for (const c of candidates) {
+    if (fs.existsSync(path.join(c, centralDir))) {
+      if (c !== lastRoot) {
+        void extensionContext?.globalState.update(LAST_ROOT_KEY, c);
+      }
+      return c;
+    }
+  }
+  return undefined;
 }
 
 /** <root>/<centralDir>/<repo>/<name> を全走査して WtInfo[] を返す */
@@ -504,7 +578,7 @@ async function scanWorktrees(): Promise<WtInfo[]> {
     return [];
   }
 
-  const result: WtInfo[] = [];
+  const targets: { repoName: string; name: string; wtPath: string }[] = [];
   let repoDirs: string[] = [];
   try {
     repoDirs = fs
@@ -527,32 +601,28 @@ async function scanWorktrees(): Promise<WtInfo[]> {
       continue;
     }
     for (const name of names) {
-      const wtPath = path.join(repoWtDir, name);
-      // git repo でなければスキップ
-      let branch: string | undefined;
-      let lastCommitEpoch: number | null = null;
-      let dirty = false;
-      try {
-        branch = (await git(wtPath, 'branch --show-current')) || undefined;
-        const ts = await git(wtPath, 'log -1 --format=%ct').catch(() => '');
-        lastCommitEpoch = ts ? parseInt(ts, 10) : null;
-        const status = await git(wtPath, 'status --porcelain').catch(() => '');
-        dirty = status.trim().length > 0;
-      } catch {
-        // .git が無い等 → それでも項目としては出す（情報なし）
-      }
-      result.push({
-        fsPath: wtPath,
-        repoPath: path.join(root, repoName),
-        repoName,
-        name,
-        branch,
-        lastCommitEpoch,
-        dirty,
-      });
+      targets.push({ repoName, name, wtPath: path.join(repoWtDir, name) });
     }
   }
-  return result;
+
+  // 1 worktree あたり 3 つの git を並列実行し、worktree 間も並列（同時8件まで）
+  return mapLimit(targets, 8, async ({ repoName, name, wtPath }): Promise<WtInfo> => {
+    // .git が無い等 → 項目としては出す（情報なし）
+    const [branch, ts, status] = await Promise.all([
+      git(wtPath, 'branch --show-current').catch(() => ''),
+      git(wtPath, 'log -1 --format=%ct').catch(() => ''),
+      git(wtPath, 'status --porcelain').catch(() => ''),
+    ]);
+    return {
+      fsPath: wtPath,
+      repoPath: path.join(root, repoName),
+      repoName,
+      name,
+      branch: branch || undefined,
+      lastCommitEpoch: ts ? parseInt(ts, 10) : null,
+      dirty: status.trim().length > 0,
+    };
+  });
 }
 
 /** ツリーのノード種別 */
@@ -565,6 +635,10 @@ class RepoGroupNode extends vscode.TreeItem {
     this.contextValue = 'repoGroup';
     this.iconPath = new vscode.ThemeIcon('repo');
     this.description = `${children.length}`;
+  }
+
+  get repoPath(): string {
+    return this.children[0].repoPath;
   }
 }
 
@@ -602,10 +676,12 @@ class WorktreeNode extends vscode.TreeItem {
     if (info.dirty) {
       this.description = '● ' + this.description;
     }
+    // 引数に this を渡すと command→arguments→this の循環参照になり、
+    // 環境によってクリックが黙って無視されるため、パス文字列だけを渡す
     this.command = {
       command: 'worktreeSwitcher.openNode',
       title: 'Open',
-      arguments: [this],
+      arguments: [info.fsPath],
     };
   }
 
@@ -621,10 +697,38 @@ class WorktreeTreeProvider implements vscode.TreeDataProvider<TreeNode> {
   private _onDidChangeTreeData = new vscode.EventEmitter<void>();
   readonly onDidChangeTreeData = this._onDidChangeTreeData.event;
   private cache: WtInfo[] | undefined;
+  private filter = '';
+  /** フィルタ適用後の件数が変わったときに通知（TreeView.message 更新用） */
+  onFilterResult?: (shown: number, total: number) => void;
 
   refresh(): void {
     this.cache = undefined;
     this._onDidChangeTreeData.fire();
+  }
+
+  getFilter(): string {
+    return this.filter;
+  }
+
+  /** フィルタ文字列を設定（キャッシュは再利用し再スキャンしない） */
+  setFilter(text: string): void {
+    this.filter = text.trim();
+    this._onDidChangeTreeData.fire();
+  }
+
+  /** worktree名 or ブランチ名に、空白区切りの全語が部分一致（大文字小文字無視）するか */
+  private matches(i: WtInfo): boolean {
+    const terms = this.filter.toLowerCase().split(/\s+/).filter(Boolean);
+    if (terms.length === 0) {
+      return true;
+    }
+    const hay = `${i.name}\n${i.branch ?? ''}`.toLowerCase();
+    return terms.every((t) => hay.includes(t));
+  }
+
+  /** 現在のフィルタに一致する worktree 一覧 */
+  async getMatches(): Promise<WtInfo[]> {
+    return (await this.getAll()).filter((i) => this.matches(i));
   }
 
   getSortMode(): SortMode {
@@ -644,7 +748,11 @@ class WorktreeTreeProvider implements vscode.TreeDataProvider<TreeNode> {
 
   async getChildren(element?: TreeNode): Promise<TreeNode[]> {
     const mode = this.getSortMode();
-    const all = await this.getAll();
+    const total = await this.getAll();
+    const all = total.filter((i) => this.matches(i));
+    if (!element) {
+      this.onFilterResult?.(all.length, total.length);
+    }
 
     // date モード: フラットに新しい順
     if (mode === 'date') {
@@ -684,11 +792,30 @@ class WorktreeTreeProvider implements vscode.TreeDataProvider<TreeNode> {
 let worktreeTreeProvider: WorktreeTreeProvider | undefined;
 
 /** ツリー項目クリック/コンテキストから「開く」 */
-async function openNode(arg?: WorktreeNode) {
-  if (arg && arg.fsPath) {
-    await openFolder(arg.fsPath);
+/** ツリー項目(クリック時はパス文字列 / メニュー時はノード)からパスを取り出す */
+function nodePath(arg?: WorktreeNode | string): string | undefined {
+  if (typeof arg === 'string') {
+    return arg;
+  }
+  return arg?.fsPath;
+}
+
+async function openNode(arg?: WorktreeNode | string) {
+  const p = nodePath(arg);
+  log?.info(`openNode called: ${p ?? '(no arg)'}`);
+  if (p) {
+    await openFolder(p, false); // クリック: このウィンドウで開く
   } else {
     await listWorktrees();
+  }
+}
+
+/** 新規ウィンドウで開く（インラインボタン / コンテキストメニュー） */
+async function openNodeInNewWindow(arg?: WorktreeNode | string) {
+  const p = nodePath(arg);
+  log?.info(`openNodeInNewWindow called: ${p ?? '(no arg)'}`);
+  if (p) {
+    await openFolder(p, true);
   }
 }
 
@@ -704,9 +831,81 @@ async function toggleSortMode() {
   );
 }
 
+let worktreeTreeView: vscode.TreeView<TreeNode> | undefined;
+
+async function applyFilter(text: string) {
+  worktreeTreeProvider?.setFilter(text);
+  const active = (worktreeTreeProvider?.getFilter() ?? '') !== '';
+  await vscode.commands.executeCommand('setContext', 'worktreeSwitcher.filterActive', active);
+  if (!active && worktreeTreeView) {
+    worktreeTreeView.message = undefined;
+  }
+}
+
+/**
+ * 入力に合わせてリアルタイムに絞り込む。
+ * ボックスを閉じてもフィルタは維持する（解除はクリアボタン）。
+ * 以前は「確定せず閉じた＝元に戻す」にしていたが、入力中にツリーをクリックすると
+ * フォーカスが外れてボックスが閉じ → フィルタが戻ってツリーが作り直され、クリックが消えていた。
+ * Enter で一致が1件ならそのまま開く。
+ */
+async function searchWorktrees() {
+  const box = vscode.window.createInputBox();
+  box.title = 'Worktree を検索';
+  box.placeholder = 'worktree名 / ブランチ名（空白区切りでAND）。Enter: 1件ならそのまま開く';
+  box.value = worktreeTreeProvider?.getFilter() ?? '';
+  box.onDidChangeValue((v) => void applyFilter(v));
+  box.onDidAccept(async () => {
+    box.hide();
+    const matches = (await worktreeTreeProvider?.getMatches()) ?? [];
+    if (matches.length === 1) {
+      await openFolder(matches[0].fsPath, false);
+    }
+  });
+  box.onDidHide(() => box.dispose());
+  box.show();
+}
+
 export function activate(context: vscode.ExtensionContext) {
   extensionContext = context;
+  const channel = vscode.window.createOutputChannel('Worktree Switcher', { log: true });
+  context.subscriptions.push(channel);
+  // ウィンドウ再読み込み直前の行が消えないよう、ファイルにも同期で書く
+  const logFile = path.join(os.homedir(), '.worktree-switcher-debug.log');
+  const write = (level: string, msg: string) => {
+    try {
+      const folders = (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath).join(',');
+      fs.appendFileSync(logFile, `${new Date().toISOString()} [${level}] (${folders}) ${msg}\n`);
+    } catch {
+      // ignore
+    }
+  };
+  log = {
+    ...channel,
+    info: (m: string) => (channel.info(m), write('info', m)),
+    error: (m: string) => (channel.error(m), write('error', m)),
+  } as unknown as vscode.LogOutputChannel;
+  log.info(`activated v${context.extension.packageJSON.version}`);
   worktreeTreeProvider = new WorktreeTreeProvider();
+  worktreeTreeView = vscode.window.createTreeView('worktreeSwitcherView', {
+    treeDataProvider: worktreeTreeProvider,
+  });
+  // 診断用: クリック(選択)が拡張まで届いているかを記録
+  worktreeTreeView.onDidChangeSelection((e) => {
+    const s = e.selection[0];
+    log?.info(`selection: ${s instanceof WorktreeNode ? s.fsPath : s?.label ?? '(none)'}`);
+  });
+  worktreeTreeProvider.onFilterResult = (shown, total) => {
+    const f = worktreeTreeProvider?.getFilter();
+    if (worktreeTreeView) {
+      worktreeTreeView.message = f
+        ? shown === 0
+          ? `「${f}」に一致する worktree はありません`
+          : `フィルタ: 「${f}」（${shown}/${total}件）`
+        : undefined;
+    }
+  };
+  vscode.commands.executeCommand('setContext', 'worktreeSwitcher.filterActive', false);
 
   // 現在のソートモードを context key に反映（タイトルボタンの出し分け）
   vscode.commands.executeCommand(
@@ -716,23 +915,31 @@ export function activate(context: vscode.ExtensionContext) {
   );
 
   // 自動更新トリガー: Workspace の .worktrees 配下の変更を監視（軽量）
-  const watcher = vscode.workspace.createFileSystemWatcher('**/.worktrees/**');
-  const onChange = () => worktreeTreeProvider?.refresh();
+  // worktree ディレクトリ自体（<repo>/<name>）の増減だけを見る。配下の全ファイルは監視しない。
+  const watcher = vscode.workspace.createFileSystemWatcher('**/.worktrees/*/*', false, true, false);
+  let debounce: NodeJS.Timeout | undefined;
+  const onChange = () => {
+    clearTimeout(debounce);
+    debounce = setTimeout(() => worktreeTreeProvider?.refresh(), 500);
+  };
   watcher.onDidCreate(onChange);
   watcher.onDidDelete(onChange);
 
-  // ウィンドウにフォーカスが戻ったら更新（他worktreeで作業後に戻ってきた時）
+  // ウィンドウにフォーカスが戻ったら更新（頻繁な再スキャンを避けるため30秒以上空いた時のみ）
+  let lastFocusRefresh = Date.now();
   const focusSub = vscode.window.onDidChangeWindowState((st) => {
-    if (st.focused) {
+    if (st.focused && Date.now() - lastFocusRefresh > 30_000) {
+      lastFocusRefresh = Date.now();
       worktreeTreeProvider?.refresh();
     }
   });
 
   context.subscriptions.push(
-    worktreeTreeProvider as any,
     watcher,
     focusSub,
-    vscode.window.registerTreeDataProvider('worktreeSwitcherView', worktreeTreeProvider),
+    worktreeTreeView,
+    vscode.commands.registerCommand('worktreeSwitcher.search', searchWorktrees),
+    vscode.commands.registerCommand('worktreeSwitcher.clearSearch', () => applyFilter('')),
     vscode.commands.registerCommand('worktreeSwitcher.create', async () => {
       await createWorktree();
       worktreeTreeProvider?.refresh();
@@ -741,9 +948,14 @@ export function activate(context: vscode.ExtensionContext) {
       await createWorktree(undefined, true);
       worktreeTreeProvider?.refresh();
     }),
+    vscode.commands.registerCommand('worktreeSwitcher.createInRepo', async (node?: RepoGroupNode) => {
+      await createWorktree(node?.repoPath);
+      worktreeTreeProvider?.refresh();
+    }),
     vscode.commands.registerCommand('worktreeSwitcher.list', listWorktrees),
     vscode.commands.registerCommand('worktreeSwitcher.remove', removeWorktree),
     vscode.commands.registerCommand('worktreeSwitcher.openNode', openNode),
+    vscode.commands.registerCommand('worktreeSwitcher.openNodeNewWindow', openNodeInNewWindow),
     vscode.commands.registerCommand('worktreeSwitcher.refresh', () =>
       worktreeTreeProvider?.refresh()
     ),

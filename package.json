@@ -2,7 +2,7 @@
   "name": "worktree-switcher",
   "displayName": "Worktree Switcher",
   "description": "Workspace配下のリポジトリからworktreeを .worktrees/<repo>/<name> に切り出し、別ウィンドウで開く",
-  "version": "0.3.1",
+  "version": "0.3.8",
   "publisher": "local",
   "license": "MIT",
   "engines": {
@@ -38,6 +38,7 @@
     "viewsWelcome": [
       {
         "view": "worktreeSwitcherView",
+        "when": "!worktreeSwitcher.filterActive",
         "contents": "worktreeがまだありません。\n[＋ worktreeを作成](command:worktreeSwitcher.create)\n[フォルダを選んで作成](command:worktreeSwitcher.createFromFolder)"
       }
     ],
@@ -53,6 +54,12 @@
         "title": "Create from Folder...",
         "category": "Worktree",
         "icon": "$(folder-opened)"
+      },
+      {
+        "command": "worktreeSwitcher.createInRepo",
+        "title": "Create Worktree in This Repository",
+        "category": "Worktree",
+        "icon": "$(add)"
       },
       {
         "command": "worktreeSwitcher.list",
@@ -84,14 +91,42 @@
         "icon": "$(list-tree)"
       },
       {
+        "command": "worktreeSwitcher.search",
+        "title": "Search",
+        "category": "Worktree",
+        "icon": "$(search)"
+      },
+      {
+        "command": "worktreeSwitcher.clearSearch",
+        "title": "Clear Search",
+        "category": "Worktree",
+        "icon": "$(clear-all)"
+      },
+      {
         "command": "worktreeSwitcher.openNode",
+        "title": "Open in This Window",
+        "category": "Worktree",
+        "icon": "$(arrow-right)"
+      },
+      {
+        "command": "worktreeSwitcher.openNodeNewWindow",
         "title": "Open in New Window",
         "category": "Worktree",
-        "icon": "$(window)"
+        "icon": "$(multiple-windows)"
       }
     ],
     "menus": {
       "view/title": [
+        {
+          "command": "worktreeSwitcher.search",
+          "when": "view == worktreeSwitcherView && !worktreeSwitcher.filterActive",
+          "group": "navigation@0"
+        },
+        {
+          "command": "worktreeSwitcher.clearSearch",
+          "when": "view == worktreeSwitcherView && worktreeSwitcher.filterActive",
+          "group": "navigation@0"
+        },
         {
           "command": "worktreeSwitcher.create",
           "when": "view == worktreeSwitcherView",
@@ -120,9 +155,24 @@
       ],
       "view/item/context": [
         {
-          "command": "worktreeSwitcher.openNode",
-          "when": "view == worktreeSwitcherView",
+          "command": "worktreeSwitcher.createInRepo",
+          "when": "view == worktreeSwitcherView && viewItem == repoGroup",
           "group": "inline@1"
+        },
+        {
+          "command": "worktreeSwitcher.openNodeNewWindow",
+          "when": "view == worktreeSwitcherView && viewItem == worktree",
+          "group": "inline@1"
+        },
+        {
+          "command": "worktreeSwitcher.openNode",
+          "when": "view == worktreeSwitcherView && viewItem == worktree",
+          "group": "0_open@1"
+        },
+        {
+          "command": "worktreeSwitcher.openNodeNewWindow",
+          "when": "view == worktreeSwitcherView && viewItem == worktree",
+          "group": "0_open@2"
         },
         {
           "command": "worktreeSwitcher.remove",
@@ -143,6 +193,11 @@
           "type": "string",
           "default": ".worktrees",
           "description": "worktreeを集約する中央ディレクトリ名。<Workspace>/<centralDirName>/<repo>/<name> に作成されます。"
+        },
+        "worktreeSwitcher.workspaceRoot": {
+          "type": "string",
+          "default": "",
+          "description": "<centralDirName> を置く Workspace ルート（例: ~/Workspace）。空なら開いているフォルダ等から自動推定。"
         },
         "worktreeSwitcher.openInNewWindow": {
           "type": "boolean",
